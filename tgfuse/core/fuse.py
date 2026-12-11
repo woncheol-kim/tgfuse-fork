@@ -16,6 +16,7 @@ from pyrogram.errors import RPCError
 from pyfuse3 import EntryAttributes, FileInfo, FUSEError, ROOT_INODE
 
 from tgfuse.config import logging_config
+from tgfuse.config.config import Config
 from tgfuse.funcs.channel import gather_all_docs
 from tgfuse.funcs.download import RawDocumentDownloader
 from tgfuse.funcs.floodwait import sleep_for_flood_wait, retry_flood_wait
@@ -35,7 +36,14 @@ pyfuse3.asyncio.enable()
 
 log = logging_config.setup_logging(__name__)
 
-BOT_DELETE_MAX_AGE = 48 * 60 * 60
+
+
+def _bot_delete_max_age() -> int:
+    """Seconds after which a bot's messages are treated as undeletable and the entry is
+    shown read-only. TG_BOT_DELETE_WINDOW_HOURS=0 (default) disables this rule: tgfuse
+    then simply tries, and an entry only becomes read-only if Telegram really refuses the
+    delete. Set 48 to get the old behaviour."""
+    return max(0, int(Config.tg_bot_delete_window_hours)) * 3600
 UNMANAGED_DIRECTORY_NAME = b"unmanaged"
 
 
@@ -265,19 +273,23 @@ class TelegramFS(pyfuse3.Operations):
         info = self._files.get(inode)
         if not info or info.get("kind") != "directory":
             raise FUSEError(errno.ENOTDIR)
-        if self._entry_is_read_only(info):
-            raise FUSEError(errno.EROFS)
+        # The directory's own read-only flag (bot delete window / delete forbidden) is
+        # deliberately NOT checked here: creating, removing or renaming entries INSIDE a
+        # directory never touches the directory's own marker message. Operations on the
+        # marker itself (rmdir, rename or move of this directory) still check it themselves.
 
     def _bot_delete_window_expired(
         self,
         message_id: int | None,
         remote_timestamp: int | None,
     ) -> bool:
+        max_age = _bot_delete_max_age()
         return bool(
-            self.bot_mode
+            max_age > 0
+            and self.bot_mode
             and message_id
             and remote_timestamp is not None
-            and int(time.time()) - remote_timestamp >= BOT_DELETE_MAX_AGE
+            and int(time.time()) - remote_timestamp >= max_age
         )
 
     def _entry_is_read_only(self, info: dict) -> bool:
@@ -1262,7 +1274,17 @@ class TelegramFS(pyfuse3.Operations):
                 async with self._lock_for(inode):
                     info = self._files.get(inode)
                     if info:
-                        self._mark_delete_forbidden(info)
+                        if info.get("message_id") is None:
+                            # The file never reached Telegram, so there is nothing to
+                            # protect. Drop the ghost entry instead of freezing it
+                            # read-only, so the name can be used again without remounting.
+                            key = (info["parent_inode"], info["file_name"])
+                            if self._name_to_inode.get(key) == inode:
+                                self._name_to_inode.pop(key, None)
+                            info["unlinked"] = True
+                            info["dirty"] = False
+                        else:
+                            self._mark_delete_forbidden(info)
                 raise FUSEError(errno.EIO) from exc
 
             remote_file = self._remote_doc_from_message(msg)
@@ -1437,7 +1459,9 @@ class TelegramFS(pyfuse3.Operations):
         is_symlink = info.get("kind") == "symlink"
         default_mode = 0o755 if is_directory else (0o777 if is_symlink else 0o644)
         mode = info.get("mode", default_mode)
-        is_ro = self.read_only or self._entry_is_read_only(info)
+        # A directory whose marker is too old for a bot to delete stays usable as a
+        # container (mode 755); only the marker itself is protected (see rmdir/rename).
+        is_ro = self.read_only or (not is_directory and self._entry_is_read_only(info))
         attr = EntryAttributes()
         attr.st_ino = inode
         file_type = stat.S_IFDIR if is_directory else (

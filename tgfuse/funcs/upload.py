@@ -7,7 +7,7 @@ from collections.abc import AsyncGenerator
 import pyrogram.session.session
 from pyrogram import raw, types, utils
 from pyrogram.client import Client
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, RPCError
 
 from tgfuse.config import logging_config
 from tgfuse.config.config import Config
@@ -19,6 +19,8 @@ MAX_UPLOAD_PART_SIZE = 512 * 1024
 FAST_UPLOAD_MIN_SIZE = 10 * 1024 * 1024
 DEFAULT_UPLOAD_WORKERS = 4
 DEFAULT_UPLOAD_BUFFER_PARTS = 16
+PART_RETRIES = 5  # attempts per file part before the whole upload is given up
+UPLOAD_ATTEMPTS = 3  # full re-uploads when Telegram reports a missing part
 
 
 def _upload_parallelism(
@@ -143,9 +145,10 @@ async def save_big_file_from_path(
                 if item is None:
                     return
                 part_index, chunk = item
+                failures = 0
                 while True:
                     try:
-                        await session.invoke(
+                        stored = await session.invoke(
                             raw.functions.upload.SaveBigFilePart(
                                 file_id=file_id,
                                 file_part=part_index,
@@ -153,9 +156,27 @@ async def save_big_file_from_path(
                                 bytes=chunk,
                             )
                         )
-                        break
+                        reason = "server answered false"
                     except FloodWait as exc:
                         await asyncio.sleep(flood_wait_seconds(exc))
+                        continue
+                    except (OSError, asyncio.TimeoutError) as exc:
+                        stored = False
+                        reason = repr(exc)
+                    # SaveBigFilePart answers false when the part was NOT stored. Ignoring
+                    # that leads to FILE_PART_X_MISSING when the media is sent.
+                    if stored:
+                        break
+                    failures += 1
+                    if failures >= PART_RETRIES:
+                        raise RuntimeError(
+                            f"Part {part_index} of {file_name} was not stored ({reason})"
+                        )
+                    log.warning(
+                        "Retrying part %s of %s (%s), attempt %s/%s",
+                        part_index, file_name, reason, failures + 1, PART_RETRIES,
+                    )
+                    await asyncio.sleep(min(2 ** failures, 15))
                 async with uploaded_lock:
                     uploaded_size += len(chunk)
                     if uploaded_size >= next_log_at or uploaded_size == file_size:
@@ -226,38 +247,51 @@ async def send_document_from_path(
     file_size: int,
     caption: str = "",
 ):
-    if file_size >= FAST_UPLOAD_MIN_SIZE:
-        uploaded = await save_big_file_from_path(
-            client,
-            file_path,
-            file_name=file_name,
-            file_size=file_size,
-        )
-    else:
-        log.info("Path upload started name=%s size=%s", file_name, file_size)
-        uploaded = await client.save_file(file_path)
-
-    log.info("Path upload sending media name=%s", file_name)
-    media = raw.types.InputMediaUploadedDocument(
-        mime_type=client.guess_mime_type(file_name) or "application/zip",
-        file=uploaded,
-        force_file=True,
-        attributes=[raw.types.DocumentAttributeFilename(file_name=file_name)],
-    )
-
-    while True:
-        try:
-            result = await client.invoke(
-                raw.functions.messages.SendMedia(
-                    peer=await client.resolve_peer(chat_id),
-                    media=media,
-                    message=caption,
-                    random_id=client.rnd_id(),
-                )
+    for attempt in range(1, UPLOAD_ATTEMPTS + 1):
+        if file_size >= FAST_UPLOAD_MIN_SIZE:
+            uploaded = await save_big_file_from_path(
+                client,
+                file_path,
+                file_name=file_name,
+                file_size=file_size,
             )
+        else:
+            log.info("Path upload started name=%s size=%s", file_name, file_size)
+            uploaded = await client.save_file(file_path)
+
+        log.info("Path upload sending media name=%s", file_name)
+        media = raw.types.InputMediaUploadedDocument(
+            mime_type=client.guess_mime_type(file_name) or "application/zip",
+            file=uploaded,
+            force_file=True,
+            attributes=[raw.types.DocumentAttributeFilename(file_name=file_name)],
+        )
+
+        try:
+            while True:
+                try:
+                    result = await client.invoke(
+                        raw.functions.messages.SendMedia(
+                            peer=await client.resolve_peer(chat_id),
+                            media=media,
+                            message=caption,
+                            random_id=client.rnd_id(),
+                        )
+                    )
+                    break
+                except FloodWait as exc:
+                    await asyncio.sleep(flood_wait_seconds(exc))
             break
-        except FloodWait as exc:
-            await asyncio.sleep(flood_wait_seconds(exc))
+        except RPCError as exc:
+            # Telegram lost a part between upload and SendMedia: send the file again
+            # under a new file id instead of failing the whole commit.
+            if "FILE_PART" in str(exc) and "MISSING" in str(exc) and attempt < UPLOAD_ATTEMPTS:
+                log.warning(
+                    "Telegram reports a missing part for name=%s (%s); re-uploading, "
+                    "attempt %s/%s", file_name, exc, attempt + 1, UPLOAD_ATTEMPTS,
+                )
+                continue
+            raise
 
     for update in result.updates:
         if isinstance(

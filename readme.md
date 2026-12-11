@@ -1,3 +1,7 @@
+# forked by WonCheol Kim
+
+Modification details to be updated.
+
 # tgfuse
 
 TelegramFS `tgfuse` is a FUSE-based filesystem that allows you to mount a Telegram chat `channel` as a local directory on your machine. You can then browse, open, and `optionally` write files directly to Telegram, as if they were stored locally on your disk.

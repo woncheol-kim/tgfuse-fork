@@ -8,6 +8,7 @@ class Config:
     chat_id: int = 0
     tg_upload_workers: int = 4
     tg_upload_buffer_parts: int = 16
+    tg_bot_delete_window_hours: int = 0
 
     @classmethod
     def load_from_env(cls):

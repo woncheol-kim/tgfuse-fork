@@ -1,0 +1,66 @@
+#!/bin/sh
+# POSIX sh: runs in Alpine's busybox ash, dash and bash.
+#
+# usage: uptest "<folder name under /dn>"
+#   DRYRUN=1 uptest "<folder>"        only report what would happen, upload nothing
+#   ON_SIMILAR=skip|upload|ask        what to do about similar existing files (default: ask)
+#   WHY=1 uptest "<folder>"           say, for each file uploaded WITHOUT asking, why nothing was
+#                                     offered to compare with (excluded files, closest names)
+#   SKIP_LIST=/path/skipped.txt       files you skip while they transfer (key s, or kill -USR1 <pid>)
+#                                     are remembered here and left out of later runs
+#   EXTRA="--similar 0.7 --same-ext-min 0.5"   any further tg_rclone_big.py options
+#   MAXMB=1800 SPOOL=/path uptest ... override the limits / spool directory
+set -eu
+
+TARGET="${1:?usage: ${0##*/} <folder name under /dn>}"
+SRC="TIMFBK2:/Archive/$TARGET"
+DST="/tmp/tgfuse_TIMF/$TARGET"
+SPOOL="${SPOOL:-/home/ubuntu/dn/tgfuse_tmp}"   # must be the TMPDIR tgfuse was started with
+MAXMB="${MAXMB:-2000}"          # files above this size are split into parts
+PART_MIB="${PART_MIB:-$(( MAXMB < 1900 ? MAXMB : 1900 ))}"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+: "${SRC:?}" "${DST:?}"
+
+if [ "${DRYRUN:-}" != 1 ]; then
+    # tgfuse keeps TWO full copies of a file in its spool while uploading it (spool + snapshot),
+    # so the spool filesystem needs 2 x the largest file + some reserve. A full spool makes the
+    # upload fail.
+    set -- "$SPOOL"/tgfuse-*
+    if [ ! -d "$1" ] && [ "${FORCE:-}" != 1 ]; then
+        echo "ERROR: no tgfuse-* spool directory in $SPOOL. Was tgfuse started with TMPDIR=$SPOOL?" >&2
+        echo "       (set FORCE=1 to continue anyway)" >&2
+        exit 1
+    fi
+    avail_mb=$(( $(df -Pk "$SPOOL" | awk 'NR==2 {print $4}') / 1024 ))
+    need_mb=$(( 2 * MAXMB + 256 ))
+    if [ "$avail_mb" -lt "$need_mb" ]; then
+        echo "ERROR: $SPOOL has $avail_mb MiB free but $need_mb MiB are needed (2 x ${MAXMB} MiB + 256)." >&2
+        echo "       Use a bigger spool directory, or lower the limit: MAXMB=$(( (avail_mb - 256) / 2 )) $0 ..." >&2
+        exit 1
+    fi
+fi
+
+# ONE tool copies every file, big or small. `rclone copy` is deliberately not used here: it
+# only recognises a file at the destination when the name is exactly the same, so a file that
+# Telegram stored as Name_2020_x265_PSA.mkv would be uploaded again as Name.2020.x265-PSA.mkv.
+# tg_rclone_big.py also skips names that differ only in punctuation, and asks (y/s) about
+# similar names or unmatched files of the same extension.
+set -- --max-size "${MAXMB}M" --part-mib "$PART_MIB" --all --no-sidecar
+if [ "${DRYRUN:-}" = 1 ]; then
+    set -- "$@" --dry-run
+fi
+if [ -n "${ON_SIMILAR:-}" ]; then
+    set -- "$@" --on-similar "$ON_SIMILAR"
+fi
+if [ "${WHY:-}" = 1 ]; then
+    set -- "$@" --why
+fi
+if [ -n "${SKIP_LIST:-}" ]; then
+    set -- "$@" --skip-list "$SKIP_LIST"
+fi
+if [ -n "${EXTRA:-}" ]; then
+    set -- "$@" $EXTRA   # unquoted on purpose: EXTRA holds several words
+fi
+
+TMPDIR="$SPOOL" python3 "$HERE/tg_rclone_big.py" "$SRC" "$DST" "$@"
