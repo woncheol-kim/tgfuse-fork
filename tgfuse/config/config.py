@@ -9,6 +9,12 @@ class Config:
     tg_upload_workers: int = 4
     tg_upload_buffer_parts: int = 16
     tg_bot_delete_window_hours: int = 0
+    # Incremental sync: check for messages newer than the highest ID seen
+    # so far every TG_SYNC_INTERVAL_SECONDS. A full-channel reconciliation
+    # (which also notices deletions/edits of old messages) runs every
+    # TG_SYNC_FULL_INTERVAL_SECONDS; 0 disables it after the initial scan.
+    tg_sync_interval_seconds: int = 30
+    tg_sync_full_interval_seconds: int = 21600
 
     @classmethod
     def load_from_env(cls):

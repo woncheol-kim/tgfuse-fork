@@ -6,7 +6,7 @@ tgfuse mount, split into parts, reading each part from rclone with its own
     SRC=TIMFBK2p:/dn/Boyoung
     DST=/home/ubuntu/dn/tgfuse_video/Boyoung
     rclone copy "$SRC" "$DST" --transfers=1 --max-size=2000M --progress
-    TMPDIR=<tgfuse's TMPDIR> python3 tg_rclone_big.py "$SRC" "$DST" --max-size 2000M
+    TMPDIR=<tgfuse's TMPDIR> python3 tg_rclone_big_resume.py "$SRC" "$DST" --max-size 2000M
 
 Each big file `dir/movie.mkv` becomes `dir/movie.mkv.part001`, `.part002`, ... and every
 part gets `dir/movie.mkv.part001.sha256`. Restore and verify with:

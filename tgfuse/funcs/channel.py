@@ -22,7 +22,9 @@ async def test_write_permission(client: Client, chat_id: int) -> bool:
         return False
 
 
-async def gather_all_docs(client: Client, chat_id: int) -> list:
+async def gather_all_docs(
+    client: Client, chat_id: int, *, raise_on_error: bool = False
+) -> list:
     """
     Gather documents from all messages in `chat_id`.
     Works for both:
@@ -32,7 +34,9 @@ async def gather_all_docs(client: Client, chat_id: int) -> list:
     me = await retry_flood_wait(lambda: client.get_me(), label="get account info")
     if me.is_bot:
         # Use the chunk-based approach for normal bots.
-        return await gather_docs_bot(client, chat_id)
+        return await gather_docs_bot(
+            client, chat_id, raise_on_error=raise_on_error
+        )
     else:
         # Use Pyrogram's search for user accounts.
         return await gather_docs_userbot(client, chat_id)

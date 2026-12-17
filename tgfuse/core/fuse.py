@@ -3,6 +3,7 @@ import contextlib
 import errno
 import os
 import shutil
+import signal
 import stat
 import tempfile
 import time
@@ -18,6 +19,7 @@ from pyfuse3 import EntryAttributes, FileInfo, FUSEError, ROOT_INODE
 from tgfuse.config import logging_config
 from tgfuse.config.config import Config
 from tgfuse.funcs.channel import gather_all_docs
+from tgfuse.funcs.docs import gather_docs_since
 from tgfuse.funcs.download import RawDocumentDownloader
 from tgfuse.funcs.floodwait import sleep_for_flood_wait, retry_flood_wait
 from tgfuse.funcs.media import (
@@ -89,6 +91,13 @@ class TelegramFS(pyfuse3.Operations):
         self._active_upload_tasks: dict[int, set[asyncio.Task]] = {}
         self._remote_delete_tasks: set[asyncio.Task] = set()
         self._sync_task = None
+        # Incremental sync watermark: highest channel message ID already
+        # scanned. Periodic syncs only fetch IDs above this; a full
+        # reconciliation runs occasionally to notice deletions/edits.
+        self._last_seen_msg_id = 0
+        self._last_full_sync_at = 0.0
+        self._sync_wakeup = asyncio.Event()
+        self._full_sync_requested = False
 
         self._fh_to_inode: dict[int, int] = {}
         self._next_fh = 1
@@ -106,11 +115,38 @@ class TelegramFS(pyfuse3.Operations):
     async def init_fs(self):
         """Gather initial docs, then start periodic sync."""
         await self._sync_initial_docs()
+        self._install_sync_signal_handlers()
         self._sync_task = asyncio.create_task(self._periodic_sync_task())
+
+    def _install_sync_signal_handlers(self):
+        """SIGUSR1 requests an immediate incremental sync, SIGUSR2 a full
+        reconciliation, without remounting."""
+        loop = asyncio.get_running_loop()
+        for sig, full in (
+            (getattr(signal, "SIGUSR1", None), False),
+            (getattr(signal, "SIGUSR2", None), True),
+        ):
+            if sig is None:
+                continue
+            try:
+                loop.add_signal_handler(sig, self._request_sync, full)
+            except (NotImplementedError, RuntimeError, ValueError):
+                log.warning("Cannot install %s sync handler.", sig)
+
+    def _request_sync(self, full: bool):
+        if full:
+            self._full_sync_requested = True
+        log.info("Manual %s sync requested by signal.", "full" if full else "incremental")
+        self._sync_wakeup.set()
 
     async def destroy(self):
         """Called on unmount => stop background tasks and best-effort flush dirty files."""
         pending_upload_inodes = set()
+        loop = asyncio.get_running_loop()
+        for sig in (getattr(signal, "SIGUSR1", None), getattr(signal, "SIGUSR2", None)):
+            if sig is not None:
+                with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                    loop.remove_signal_handler(sig)
         if self._sync_task:
             self._sync_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -178,9 +214,12 @@ class TelegramFS(pyfuse3.Operations):
     async def _sync_initial_docs(self):
         log.info("Initial sync: gather existing docs from channel...")
         docs = [self._normalize_remote_doc(doc) for doc in await gather_all_docs(
-            self._tg_client, self._chat_id
+            self._tg_client, self._chat_id, raise_on_error=True
         )]
         self._add_remote_docs(docs)
+        if docs:
+            self._last_seen_msg_id = max(doc[0] for doc in docs)
+        self._last_full_sync_at = time.monotonic()
 
         bot_expired = sum(
             info.get("read_only_reason") == "bot-delete-window"
@@ -394,11 +433,26 @@ class TelegramFS(pyfuse3.Operations):
         self._msg_id_to_inode[m_id] = inode
 
     async def _periodic_sync_task(self):
-        """Runs every 30s, checks for new/removed docs in the channel."""
+        """Incremental sync every TG_SYNC_INTERVAL_SECONDS (default 30s):
+        only messages newer than the watermark are fetched. A full
+        reconciliation runs every TG_SYNC_FULL_INTERVAL_SECONDS (default
+        6h, 0 disables) and on SIGUSR2; SIGUSR1 wakes an incremental sync
+        immediately."""
+        interval = max(1, int(Config.tg_sync_interval_seconds))
+        full_interval = int(Config.tg_sync_full_interval_seconds)
         while True:
             try:
-                await asyncio.sleep(30)
-                await self._sync_channel_updates()
+                try:
+                    await asyncio.wait_for(self._sync_wakeup.wait(), interval)
+                except (asyncio.TimeoutError, TimeoutError):
+                    pass
+                self._sync_wakeup.clear()
+                full = self._full_sync_requested or (
+                    full_interval > 0
+                    and time.monotonic() - self._last_full_sync_at >= full_interval
+                )
+                self._full_sync_requested = False
+                await self._sync_channel_updates(full=full)
             except asyncio.CancelledError:
                 log.info("Background sync task cancelled.")
                 return
@@ -418,11 +472,51 @@ class TelegramFS(pyfuse3.Operations):
         )
         return self._remote_entry_from_message(msg)
 
-    async def _sync_channel_updates(self):
-        """Add new docs & remove missing docs from local state."""
-        log.debug("Syncing channel updates...")
+    async def _sync_channel_updates(self, *, full: bool = False):
+        if full:
+            await self._sync_channel_updates_full()
+        else:
+            await self._sync_channel_updates_incremental()
+
+    async def _sync_channel_updates_incremental(self):
+        """Fetch only messages newer than the watermark and add new docs.
+
+        Deletions/edits of already-known messages are not noticed here;
+        the periodic full reconciliation covers those. The watermark only
+        advances after a successful fetch, so a failed cycle is retried
+        from the same point instead of skipping messages.
+        """
+        log.debug(
+            "Incremental sync: fetching messages after msg_id=%s...",
+            self._last_seen_msg_id,
+        )
+        docs, highest_existing_id = await gather_docs_since(
+            self._tg_client, self._chat_id, self._last_seen_msg_id
+        )
+        new_docs = []
+        for doc in docs:
+            doc = self._normalize_remote_doc(doc)
+            if doc[0] in self._suppressed_msg_ids:
+                log.debug("Ignoring locally deleted stale msg_id=%s from channel sync.", doc[0])
+                continue
+            if doc[0] in self._msg_id_to_inode:
+                # Already known, e.g. uploaded through this mount.
+                continue
+            new_docs.append(doc)
+        self._add_remote_docs(new_docs)
+        for doc in new_docs:
+            log.info("New remote entry msg_id=%s", doc[0])
+        if highest_existing_id > self._last_seen_msg_id:
+            self._last_seen_msg_id = highest_existing_id
+        log.debug(
+            "Incremental sync complete, watermark msg_id=%s.", self._last_seen_msg_id
+        )
+
+    async def _sync_channel_updates_full(self):
+        """Full reconciliation: add new docs & remove missing docs."""
+        log.debug("Syncing channel updates (full)...")
         docs = [self._normalize_remote_doc(doc) for doc in await gather_all_docs(
-            self._tg_client, self._chat_id
+            self._tg_client, self._chat_id, raise_on_error=True
         )]
         current_msgs = {}
         seen_msg_ids = set()
@@ -485,6 +579,11 @@ class TelegramFS(pyfuse3.Operations):
         for doc in new_docs:
             log.info("New remote entry msg_id=%s", doc[0])
 
+        if docs:
+            self._last_seen_msg_id = max(
+                self._last_seen_msg_id, max(doc[0] for doc in docs)
+            )
+        self._last_full_sync_at = time.monotonic()
         log.debug("Channel sync complete.")
 
     def _new_file_info(
