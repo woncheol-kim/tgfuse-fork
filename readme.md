@@ -1,8 +1,10 @@
 # forked by WonCheol Kim
 
 Fork changes include incremental channel sync (see **Automatic synchronization**
-below) and the rclone helper scripts `tg_rclone_big.py` /
-`tg_rclone_big_resume.py` (see **Copying large files from rclone** below).
+below), the rclone helper scripts `tg_rclone_big.py` /
+`tg_rclone_big_resume.py` (see **Copying large files from rclone** below), and
+`cpjson.py`, a mountless uploader driven by an rclone listing JSON (see
+**Copying without a mount: cpjson.py** below).
 
 # tgfuse
 
@@ -115,6 +117,72 @@ same arguments plus:
   remembers skipped files across runs, and `--why` explains uploads that
   were not asked about. Note the script's `SIGUSR1` is unrelated to the
   mount process's `SIGUSR1` sync trigger above.
+
+### Copying without a mount: cpjson.py
+
+`cpjson.py` copies a directory tree into a Telegram channel **without any
+FUSE mount**. It writes the same `tgfuse:v1:` caption metadata as the mount,
+so a later tgfuse mount of the channel sees the uploaded structure as-is.
+Use it on a server where mounting is unavailable or unwanted, or to upload
+in parallel with a mount elsewhere.
+
+The file list and directory structure come from an rclone `lsjson -R` JSON
+file; file contents are fetched from an rclone remote path or a local
+directory. Configuration is a block of variables at the top of the script
+(`LISTING_JSON`, `SOURCE`, `TARGET_DIR`, `CHAT_ID`, state/staging/session
+paths, pacing, size filters). It needs Python 3.11+, `pyrofork`
+(`pip install pyrofork`), rclone if `SOURCE` is a remote, and
+`TG_ID` / `TG_HASH` / `TG_TOKEN` in the environment (the bot must be a
+channel admin). Generate the listing and run:
+
+```bash
+rclone lsjson -R --no-mimetype --no-modtime remote:/path/to/source > listing.json
+# edit LISTING_JSON / SOURCE / TARGET_DIR / CHAT_ID in cpjson.py
+./cpjson.py --dry-run   # print the plan from the JSON only
+./cpjson.py
+```
+
+- Before uploading, the channel is scanned (bot-mode message-ID chunks) and
+  existing directory markers and files are indexed. A file whose name and
+  size already exist under the same directory is skipped. The scan is
+  cached in the state file with a message-ID watermark, so reruns only
+  fetch newer messages; `--rescan` forces a full scan.
+- The directory structure follows the markers already in the channel. On
+  any mismatch (same path under a different directory id, a marker with an
+  unexpected parent, an orphaned marker, an existing file part with an
+  unexpected size) the run pauses and asks what to do: use the existing
+  entry, re-send the marker (repair), skip the subtree/file, upload anyway,
+  or quit.
+- While a file is transferring, pressing `s` pauses and asks whether to
+  skip the current file manually, continue it, or quit. Manually skipped
+  files are remembered in the state file.
+- Progress is shown in real time on one line: overall file count, current
+  file and part, download/upload percentage, speed and ETA.
+- Each file is downloaded whole first (resumable staging, prefetched ahead
+  of the upload) and split only if its actual size exceeds 2000 MiB, into
+  1,992,294,400-byte parts named `filename.ext.part.001`, `.part.002`, ...
+  (note the extra dot compared with `tg_rclone_big.py`'s `.part001`).
+  Zero-byte files are skipped, as Telegram cannot store them.
+  `MIN_FILE_SIZE_BYTES` / `MAX_FILE_SIZE_BYTES` / `DEFER_IMAGES` restrict a
+  run to e.g. large files only (`MIN_FILE_SIZE_BYTES = 20971521` for
+  >20 MiB), complementing a small-file run elsewhere.
+- After each marker and file-part upload, the returned message is fetched
+  back and checked against what was sent (directory id/parent/name, or
+  parent/file name/size). This catches the case where a concurrent
+  uploader using the same bot makes the send response point at the other
+  uploader's message, which would otherwise record a file as uploaded
+  while it never landed in the channel. On mismatch the run pauses and
+  asks whether to re-upload, continue, or quit.
+- Nothing is ever deleted from the channel, and interrupting and rerunning
+  resumes from the state file plus the channel scan.
+
+Caution: run only one uploader per bot/channel at a time if you can.
+Concurrent uploaders sharing one bot can lose or misrecord messages (see
+the verification above), contend for FloodWait limits, and see each
+other's work only after a rescan. If several must run at once, give them
+disjoint directory trees, prefer "use existing"/"skip" over marker repair
+while others are uploading, and reconcile the channel against the state
+files with a full scan after all of them finish.
 
 ### Disclaimer
 
