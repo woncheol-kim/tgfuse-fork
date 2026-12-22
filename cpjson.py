@@ -757,7 +757,16 @@ class SkipFile(Exception):
 
 async def flood_wait_retry(factory, console: Console, label: str,
                            check_skip=None):
+    """Run factory(), riding out FloodWait and dropped connections.
+
+    Connection errors (OSError / timeout, e.g. "Connection lost" from
+    a dead MTProto socket) are retried with backoff for up to ~30
+    minutes instead of aborting the whole run.  Callers that send a
+    message must capture a fixed random_id in the factory so a retry
+    after a lost response cannot create a duplicate message.
+    """
     from pyrogram.errors import FloodWait
+    conn_failures = 0
     while True:
         if check_skip is not None:
             await check_skip()
@@ -766,6 +775,18 @@ async def flood_wait_retry(factory, console: Console, label: str,
         except FloodWait as exc:
             wait = int(getattr(exc, "value", 0) or 0) + 1
             console.log(f"  FloodWait {wait}s ({label})")
+            for _ in range(wait):
+                await asyncio.sleep(1)
+                if check_skip is not None:
+                    await check_skip()
+        except (OSError, asyncio.TimeoutError) as exc:
+            conn_failures += 1
+            if conn_failures > 30:
+                raise
+            wait = min(10 * 2 ** (conn_failures - 1), 60)
+            console.log(
+                f"  connection lost ({label}): {exc!r}; "
+                f"retry {conn_failures}/30 in {wait}s")
             for _ in range(wait):
                 await asyncio.sleep(1)
                 if check_skip is not None:
@@ -826,10 +847,15 @@ async def _send_document_inner(app, chat_id: int, path: Path, name: str,
                 file_name=name)])
         try:
             peer = await app.resolve_peer(chat_id)
+            # Fixed random_id across connection retries: if the first
+            # SendMedia reached the server but the response was lost,
+            # Telegram deduplicates the retry instead of posting the
+            # file twice.
+            random_id = app.rnd_id()
             result = await flood_wait_retry(
                 lambda: app.invoke(raw.functions.messages.SendMedia(
                     peer=peer, media=media,
-                    message=caption, random_id=app.rnd_id())),
+                    message=caption, random_id=random_id)),
                 console, name, check_skip)
             break
         except RPCError as exc:
@@ -922,10 +948,10 @@ async def _save_big_file(app, path: Path, name: str, size: int,
                     if stored:
                         break
                     failures += 1
-                    if failures >= 5:
+                    if failures >= 30:
                         raise RuntimeError(
                             f"part {index} of {name} not stored ({reason})")
-                    await asyncio.sleep(min(2 ** failures, 15))
+                    await asyncio.sleep(min(2 ** failures, 30))
                 async with lock:
                     uploaded += len(chunk)
                     elapsed = max(time.monotonic() - started, 1e-6)
@@ -1478,10 +1504,14 @@ async def run(args) -> int:
             budget = int(STAGING_BUDGET_GB * 1024 ** 3)
 
             def staged_bytes() -> int:
+                # Count split-part slices too: a part temp file sits next
+                # to the whole staged file while it uploads, so ignoring
+                # it would let prefetch push staging well past the budget.
                 total = 0
-                for f in staging.glob("dl-*.bin"):
-                    with contextlib.suppress(OSError):
-                        total += f.stat().st_size
+                for pattern in ("dl-*.bin", "tgfs-slice-*"):
+                    for f in staging.glob(pattern):
+                        with contextlib.suppress(OSError):
+                            total += f.stat().st_size
                 return total
 
             async def producer() -> None:

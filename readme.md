@@ -189,6 +189,10 @@ reject modern channel ids when the peer is not yet cached.
 - Progress is shown in real time on two lines (upload above, download
   below): current file and part, download/upload percentage, speed and
   ETA.
+- Dropped Telegram connections (`Connection lost`) during scan, upload
+  or send are retried with backoff for up to about 30 minutes instead of
+  aborting the run; message sends reuse a fixed `random_id` across those
+  retries so a lost response cannot post the file twice.
 - Each file is downloaded whole first (resumable staging, prefetched ahead
   of the upload) and split only if its actual size exceeds 2000 MiB, into
   1,992,294,400-byte parts named `filename.ext.part.001`, `.part.002`, ...
@@ -199,6 +203,12 @@ reject modern channel ids when the peer is not yet cached.
   is skipped, a contiguous prefix is resumed in the same part size and
   naming, and a broken set pauses and asks before duplicating anything.
   Zero-byte files are skipped, as Telegram cannot store them.
+  `STAGING_BUDGET_GB` only pauses prefetch downloads; it is not a hard
+  cap on staging disk use. A file larger than the budget is still
+  downloaded whole once staging is empty, and while a split file uploads,
+  one part temp file (up to ~1.86 GiB) sits next to the whole staged
+  file, so peak staging use is roughly the largest split file plus one
+  part. Prefetch accounting counts those part temp files too.
   `MIN_FILE_SIZE_BYTES` / `MAX_FILE_SIZE_BYTES` / `DEFER_IMAGES` restrict a
   run to e.g. large files only (`MIN_FILE_SIZE_BYTES = 20971521` for
   >20 MiB), complementing a small-file run elsewhere.
