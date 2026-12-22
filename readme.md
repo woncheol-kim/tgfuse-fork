@@ -128,19 +128,47 @@ in parallel with a mount elsewhere.
 
 The file list and directory structure come from an rclone `lsjson -R` JSON
 file; file contents are fetched from an rclone remote path or a local
-directory. Configuration is a block of variables at the top of the script
-(`LISTING_JSON`, `SOURCE`, `TARGET_DIR`, `CHAT_ID`, state/staging/session
-paths, pacing, size filters). It needs Python 3.11+, `pyrofork`
-(`pip install pyrofork`), rclone if `SOURCE` is a remote, and
+directory. Configuration lives in `cpjson.conf` (`KEY = value` lines:
+`LISTING_JSON`, `LISTING_PREFIX`, `SOURCE`, `TARGET_DIR`, `CHAT_ID`,
+state/staging/session paths, pacing, size filters); the script looks for
+`--config PATH`, `$CPJSON_CONF`, `./cpjson.conf`, then `cpjson.conf` next
+to itself, and any omitted key keeps the default built into the script.
+Unknown keys warn and are ignored rather than aborting the run; values
+are forgiving (`true`/`false`, unquoted strings, and quoted numbers such
+as `CHAT_ID = "-100..."` all work), and `PART_BYTES` /
+`SPLIT_THRESHOLD_BYTES` can override the split size and threshold. It needs Python 3.11+,
+`pyrofork` (`pip install pyrofork`), rclone if `SOURCE` is a remote, and
 `TG_ID` / `TG_HASH` / `TG_TOKEN` in the environment (the bot must be a
 channel admin). Generate the listing and run:
 
 ```bash
 rclone lsjson -R --no-mimetype --no-modtime remote:/path/to/source > listing.json
-# edit LISTING_JSON / SOURCE / TARGET_DIR / CHAT_ID in cpjson.py
+# edit LISTING_JSON / SOURCE / TARGET_DIR / CHAT_ID in cpjson.conf
 ./cpjson.py --dry-run   # print the plan from the JSON only
 ./cpjson.py
 ```
+
+`LISTING_JSON` and `SOURCE` must describe the same root: paths in the JSON
+are taken as relative to `SOURCE`, and the tree is created under
+`TARGET_DIR` (a single folder name in the channel root; nested names such
+as `video/2018` are not supported). If the JSON was generated from a
+parent of the directory you want — e.g. `rclone lsjson -R remote:/dn`
+while copying only `/dn/video` — set `LISTING_PREFIX = "video"` with
+`SOURCE = "remote:/dn/video"` and `TARGET_DIR = "video"`: only entries
+under `video/` are used, the prefix is stripped, and
+`/dn/video/2018/...` lands in the channel as `/video/2018/...`.
+
+The destination structure does not need to exist beforehand: missing
+directory markers (including for empty directories) are created,
+parent-first, before any file is uploaded. Each marker is one Telegram
+message, so at the default 3-second pacing a tree of 420 directories
+takes roughly 21 minutes just to create. Use a separate `STATE_FILE`
+(and preferably a separate `STAGING_DIR`) per channel and per tree:
+reusing a state file from another channel would apply that channel's
+scan cache and completion records here and skip files that are not
+actually present. A fresh session directory is fine; the script primes
+its channel-peer cache itself, which also covers pyrogram versions that
+reject modern channel ids when the peer is not yet cached.
 
 - Before uploading, the channel is scanned (bot-mode message-ID chunks) and
   existing directory markers and files are indexed. A file whose name and
@@ -153,15 +181,23 @@ rclone lsjson -R --no-mimetype --no-modtime remote:/path/to/source > listing.jso
   unexpected size) the run pauses and asks what to do: use the existing
   entry, re-send the marker (repair), skip the subtree/file, upload anyway,
   or quit.
-- While a file is transferring, pressing `s` pauses and asks whether to
-  skip the current file manually, continue it, or quit. Manually skipped
-  files are remembered in the state file.
-- Progress is shown in real time on one line: overall file count, current
-  file and part, download/upload percentage, speed and ETA.
+- While a file is transferring (downloading, waiting out a FloodWait, or
+  uploading), pressing `s` pauses and asks whether to skip the current
+  file manually, skip its whole subdirectory, continue it, or quit.
+  Manually skipped files and subdirectories are remembered in the state
+  file.
+- Progress is shown in real time on two lines (upload above, download
+  below): current file and part, download/upload percentage, speed and
+  ETA.
 - Each file is downloaded whole first (resumable staging, prefetched ahead
   of the upload) and split only if its actual size exceeds 2000 MiB, into
   1,992,294,400-byte parts named `filename.ext.part.001`, `.part.002`, ...
   (note the extra dot compared with `tg_rclone_big.py`'s `.part001`).
+  Files already in the channel as an older unconditional split (e.g.
+  1800 MiB `.part001` chunks, including files that never needed splitting)
+  are recognised: a complete contiguous part set summing to the file size
+  is skipped, a contiguous prefix is resumed in the same part size and
+  naming, and a broken set pauses and asks before duplicating anything.
   Zero-byte files are skipped, as Telegram cannot store them.
   `MIN_FILE_SIZE_BYTES` / `MAX_FILE_SIZE_BYTES` / `DEFER_IMAGES` restrict a
   run to e.g. large files only (`MIN_FILE_SIZE_BYTES = 20971521` for

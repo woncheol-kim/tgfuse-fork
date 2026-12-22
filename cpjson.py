@@ -23,9 +23,11 @@ Behaviour
   pauses and asks what to do: create/repair, use existing, skip the
   subtree, or quit.
 * While a file is transferring, pressing `s` pauses and asks whether
-  to skip the current file manually, continue it, or quit.
-* Progress is shown in real time on one line: overall files/bytes,
-  current file and part, download/upload percentage, speed and ETA.
+  to skip the current file manually, skip its whole subdirectory,
+  continue it, or quit.
+* Progress is shown in real time on two lines (upload above, download
+  below): current file and part, download/upload percentage, speed
+  and ETA.
 * Files larger than 2000 MiB are split into 1,992,294,400-byte parts
   named `filename.ext.part.001`, `.part.002`, ...  The whole file is
   downloaded first and the split decision uses its actual size.
@@ -40,12 +42,15 @@ Requirements
 * Environment: TG_ID, TG_HASH, TG_TOKEN (bot must be a channel admin).
   HTTPS_PROXY is honoured for the MTProto connection if set.
 
-Edit the configuration variables below, then run:  ./cpjson.py
+Configuration lives in cpjson.conf (KEY = value lines; see
+load_config for the search order).  The variables below are the
+defaults for keys the conf file omits.  Then run:  ./cpjson.py
 Use --dry-run to print the plan from the JSON without touching Telegram.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import asyncio
 import base64
 import contextlib
@@ -53,6 +58,7 @@ import hashlib
 import json
 import math
 import os
+import queue as queue_module
 import re
 import subprocess
 import sys
@@ -66,6 +72,10 @@ from pathlib import Path
 # Configuration: edit these variables.
 # --------------------------------------------------------------------------
 LISTING_JSON = "TIMF_2017.json"          # rclone lsjson -R output file
+LISTING_PREFIX = ""                      # if the JSON was made from a parent
+                                         # of SOURCE, set the subdir to copy,
+                                         # e.g. "video" for lsjson of /dn
+                                         # with SOURCE=...:/dn/video
 SOURCE = "TIMFBK2:/Archive/2017"         # rclone remote path or local dir
 TARGET_DIR = "2017"                      # destination folder in channel root
 CHAT_ID = -1005869529300                 # Telegram channel id (TIMF)
@@ -82,6 +92,152 @@ UPLOAD_WORKERS = 4                       # parallel MTProto upload parts
 MIN_FILE_SIZE_BYTES = 0                  # e.g. 20971521 for >20MiB only
 MAX_FILE_SIZE_BYTES = 0                  # e.g. 20971520 for <=20MiB only
 DEFER_IMAGES = False                     # skip image files for now
+
+CONFIG_KEYS = (
+    "LISTING_JSON", "LISTING_PREFIX", "SOURCE", "TARGET_DIR", "CHAT_ID",
+    "STATE_FILE", "STAGING_DIR", "SESSION_DIR", "RCLONE", "INTERVAL",
+    "PREFETCH", "STAGING_BUDGET_GB", "RETRIES", "RETRY_WAIT",
+    "UPLOAD_WORKERS", "MIN_FILE_SIZE_BYTES", "MAX_FILE_SIZE_BYTES",
+    "DEFER_IMAGES", "PART_BYTES", "SPLIT_THRESHOLD_BYTES",
+)
+
+
+def _strip_config_comment(value: str) -> str:
+    """Drop a trailing # comment, but keep # inside quotes (paths)."""
+    quote = None
+    escaped = False
+    for i, ch in enumerate(value):
+        if escaped:
+            escaped = False
+        elif ch == "\\" and quote:
+            escaped = True
+        elif quote:
+            if ch == quote:
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (i == 0 or value[i - 1].isspace()):
+            return value[:i].strip()
+    return value.strip()
+
+
+def _parse_config_value(key: str, raw: str):
+    """Parse one conf value leniently: Python literals, true/false,
+    unquoted strings for string keys, and numeric strings for numeric
+    keys (CHAT_ID = "-100..." works).  Coerced to the default's type
+    so a wrong type fails here with the line, not mid-transfer."""
+    default = globals()[key]
+    text = _strip_config_comment(raw)
+    lowered = text.lower()
+    if lowered in ("true", "false"):
+        parsed = lowered == "true"
+    elif lowered in ("none", "null"):
+        parsed = None
+    else:
+        try:
+            parsed = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            if isinstance(default, str):
+                parsed = text          # unquoted string, e.g. a path
+            else:
+                raise
+    if isinstance(default, bool):
+        if isinstance(parsed, str) and parsed.lower() in (
+                "true", "false", "yes", "no", "1", "0"):
+            return parsed.lower() in ("true", "yes", "1")
+        if isinstance(parsed, (bool, int)):
+            return bool(parsed)
+    elif isinstance(default, int):
+        if isinstance(parsed, str):
+            parsed = int(parsed.replace("_", "").replace(",", ""), 10)
+        if isinstance(parsed, float) and parsed.is_integer():
+            parsed = int(parsed)
+        if isinstance(parsed, int) and not isinstance(parsed, bool):
+            return parsed
+    elif isinstance(default, float):
+        if isinstance(parsed, (int, float)) \
+                and not isinstance(parsed, bool):
+            return float(parsed)
+        if isinstance(parsed, str):
+            return float(parsed.replace("_", ""))
+    elif isinstance(default, str):
+        if isinstance(parsed, str):
+            return parsed
+        if isinstance(parsed, (int, float)):
+            return str(parsed)
+    raise ValueError(f"expected {type(default).__name__}, got {text!r}")
+
+
+def _validate_config(path) -> None:
+    def bad(msg):
+        raise RuntimeError(f"{path}: {msg}")
+    if not TARGET_DIR or "/" in TARGET_DIR or "\\" in TARGET_DIR \
+            or TARGET_DIR in (".", ".."):
+        bad(f"TARGET_DIR must be a single folder name, got {TARGET_DIR!r}")
+    if ".." in LISTING_PREFIX.strip("/").split("/"):
+        bad(f"LISTING_PREFIX must not contain '..': {LISTING_PREFIX!r}")
+    if CHAT_ID >= -1_000_000_000_000:
+        bad(f"CHAT_ID must be a channel id like -1005869529300, "
+            f"got {CHAT_ID}")
+    for key in ("PREFETCH", "RETRIES", "UPLOAD_WORKERS"):
+        if globals()[key] < 1:
+            bad(f"{key} must be >= 1, got {globals()[key]}")
+    if INTERVAL < 0 or RETRY_WAIT < 0 or STAGING_BUDGET_GB < 0:
+        bad("INTERVAL, RETRY_WAIT and STAGING_BUDGET_GB must be >= 0")
+    if MIN_FILE_SIZE_BYTES < 0 or MAX_FILE_SIZE_BYTES < 0 or (
+            MIN_FILE_SIZE_BYTES and MAX_FILE_SIZE_BYTES
+            and MIN_FILE_SIZE_BYTES > MAX_FILE_SIZE_BYTES):
+        bad("MIN_FILE_SIZE_BYTES / MAX_FILE_SIZE_BYTES are inconsistent")
+    limit = 2000 * 1024 * 1024
+    if not 0 < PART_BYTES <= limit:
+        bad(f"PART_BYTES must be within 1..{limit}, got {PART_BYTES}")
+    if not 0 < SPLIT_THRESHOLD_BYTES <= limit:
+        bad(f"SPLIT_THRESHOLD_BYTES must be within 1..{limit}, "
+            f"got {SPLIT_THRESHOLD_BYTES}")
+
+
+def load_config(explicit: str | None) -> str | None:
+    """Override the defaults above from cpjson.conf (KEY = value
+    lines).  Search order: --config, $CPJSON_CONF, ./cpjson.conf,
+    cpjson.conf next to this script.  Unknown keys warn and are
+    ignored; known keys are type-checked."""
+    candidates = []
+    if explicit:
+        candidates.append(Path(explicit))
+    elif os.environ.get("CPJSON_CONF"):
+        candidates.append(Path(os.environ["CPJSON_CONF"]))
+    else:
+        candidates.append(Path.cwd() / "cpjson.conf")
+        candidates.append(Path(__file__).resolve().parent / "cpjson.conf")
+    for path in candidates:
+        if not path.is_file():
+            if explicit or os.environ.get("CPJSON_CONF"):
+                raise RuntimeError(f"config file not found: {path}")
+            continue
+        for lineno, line in enumerate(
+                path.read_text(encoding="utf-8-sig").splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if not sep:
+                raise RuntimeError(
+                    f"{path}:{lineno}: expected KEY = value, "
+                    f"got: {line!r}")
+            if key not in CONFIG_KEYS:
+                print(f"warning: {path}:{lineno}: ignoring unknown "
+                      f"key {key!r}", file=sys.stderr)
+                continue
+            try:
+                globals()[key] = _parse_config_value(key, value)
+            except (ValueError, SyntaxError) as exc:
+                raise RuntimeError(
+                    f"{path}:{lineno}: bad value for {key}: {exc}")
+        _validate_config(path)
+        return str(path)
+    return None
+
 
 PART_BYTES = 1_992_294_400               # 1900 MiB
 SPLIT_THRESHOLD_BYTES = 2000 * 1024 * 1024
@@ -161,9 +317,11 @@ def directory_id(target: str, rel: str) -> str:
 # Listing / names / parts
 # --------------------------------------------------------------------------
 
-def load_listing(path: str) -> tuple[list[str], list[tuple[str, int]]]:
+def load_listing(path: str,
+                 prefix: str = "") -> tuple[list[str], list[tuple[str, int]]]:
     raw = json.loads(Path(path).read_text(encoding="utf-8"))
     items = raw["items"] if isinstance(raw, dict) else raw
+    prefix = prefix.strip("/")
     dirs: set[str] = set()
     files: list[tuple[str, int]] = []
     for it in items:
@@ -171,6 +329,12 @@ def load_listing(path: str) -> tuple[list[str], list[tuple[str, int]]]:
         if not rel or rel.startswith("/") or ".." in rel.split("/") \
                 or "" in rel.split("/"):
             continue
+        if prefix:
+            if rel == prefix:
+                continue               # the prefix dir itself = SOURCE root
+            if not rel.startswith(prefix + "/"):
+                continue               # outside the subtree to copy
+            rel = rel[len(prefix) + 1:]
         if it.get("IsDir"):
             dirs.add(rel)
         else:
@@ -195,6 +359,55 @@ def part_ranges(size: int) -> list[tuple[int, int, int]]:
             for i in range(count)]
 
 
+def legacy_part_set(existing: dict, base: str, size: int):
+    """Recognise a file uploaded by the older unconditional splitter
+    (e.g. 1800 MiB chunks named ``name.part001`` with no dot), which
+    the normal whole-file / .part.001 checks miss, causing duplicate
+    uploads.  Returns (status, part_size):
+      ("complete", P)  contiguous parts summing to size -> skip file
+      ("partial", P)   contiguous prefix; resume with same P/naming
+      ("broken", None) parts exist but gaps/non-uniform -> ask user
+      (None, None)     no legacy parts
+    """
+    parts = {}
+    pattern = re.compile(re.escape(base) + r"\.part(\d{3})$")
+    # Telegram/tgfuse may have normalised punctuation in the stored
+    # name; compare normalised forms too ("name.mp4.part001" ->
+    # "name_mp4_part001").
+    norm_pattern = re.compile(
+        re.escape(norm_name(base)) + r"_part(\d{3})$")
+    for name, sz in existing.items():
+        m = pattern.match(name) or norm_pattern.match(norm_name(name))
+        if m:
+            parts[int(m.group(1))] = sz
+    if not parts:
+        return None, None
+    indices = sorted(parts)
+    if indices != list(range(1, len(indices) + 1)):
+        return "broken", None
+    total = sum(parts.values())
+    if total == size:
+        return "complete", parts[1]
+    if total > size:
+        return "broken", None
+    part_size = parts[1]
+    # every present part except possibly... all present parts must be
+    # full-size chunks, since more of the file remains
+    if any(parts[i] != part_size for i in indices):
+        return "broken", None
+    return "partial", part_size
+
+
+def legacy_ranges(size: int, part_size: int):
+    ranges, offset, index = [], 0, 1
+    while offset < size:
+        count = min(part_size, size - offset)
+        ranges.append((index, offset, count))
+        offset += count
+        index += 1
+    return ranges
+
+
 def upload_names(name: str, size: int) -> list[str]:
     if size <= SPLIT_THRESHOLD_BYTES:
         return [name]
@@ -210,7 +423,8 @@ def fit_name(name: str, max_bytes: int = 230) -> str:
     b = name.encode("utf-8")
     if len(b) > max_bytes:
         stem, ext = os.path.splitext(name)
-        ext_b = ext.encode("utf-8")[:16]
+        ext_b = ext.encode("utf-8")[:16].decode(
+            "utf-8", "ignore").encode()
         tag = b"_" + hashlib.sha1(b).hexdigest()[:8].encode()
         room = max_bytes - len(ext_b) - len(tag)
         b = stem.encode("utf-8")[:room].decode("utf-8", "ignore").encode() \
@@ -234,33 +448,67 @@ def src_join(source: str, rel: str) -> str:
 # --------------------------------------------------------------------------
 
 class Console:
+    """Two progress lines (upload above, download below) redrawn in
+    place, throttled; one key-reader thread dispatching either to the
+    [s] skip watcher or to an open prompt, never both."""
+
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.line = ""
+        self.lines: dict[str, str] = {}
+        self._drawn = 0                    # progress lines on screen
+        self._last_draw = 0.0
         self.skip_requested = threading.Event()
         self.paused = threading.Event()      # set while a prompt is open
         self._stop_keys = threading.Event()
         self._key_thread: threading.Thread | None = None
         self._old_termios = None
+        self._ask_queue: queue_module.Queue | None = None
+        self.upload_active = False
+        self.upload_subdir: str | None = None
+        self.download_subdir: str | None = None
+        self.skipped_dirs: set[str] = set()
+
+    def _erase_locked(self) -> None:
+        if self._drawn:
+            sys.stdout.write("\r\x1b[K")
+            if self._drawn > 1:
+                sys.stdout.write("\x1b[1B\r\x1b[K\x1b[1A\r")
+            self._drawn = 0
+
+    def _draw_locked(self) -> None:
+        self._erase_locked()
+        shown = [self.lines[k] for k in ("upload", "download", "scan")
+                 if self.lines.get(k)]
+        if shown:
+            sys.stdout.write("\r" + shown[0])
+            if len(shown) > 1:
+                sys.stdout.write("\n\r" + shown[1] + "\x1b[1A\r")
+            self._drawn = min(len(shown), 2)
+        sys.stdout.flush()
+        self._last_draw = time.monotonic()
 
     def log(self, msg: str = "") -> None:
         with self.lock:
-            sys.stdout.write("\r\x1b[K" + msg + "\n")
-            if self.line:
-                sys.stdout.write("\r" + self.line)
-            sys.stdout.flush()
+            self._erase_locked()
+            sys.stdout.write(msg + "\n")
+            self._draw_locked()
 
-    def progress(self, line: str) -> None:
+    def progress(self, line: str, kind: str = "upload") -> None:
         with self.lock:
-            self.line = line[:200]
-            sys.stdout.write("\r\x1b[K" + self.line)
-            sys.stdout.flush()
+            if line:
+                self.lines[kind] = line[:200]
+            else:
+                self.lines.pop(kind, None)
+            if time.monotonic() - self._last_draw >= 0.2 or not line:
+                self._draw_locked()
 
-    def clear_progress(self) -> None:
+    def clear_progress(self, kind: str | None = None) -> None:
         with self.lock:
-            self.line = ""
-            sys.stdout.write("\r\x1b[K")
-            sys.stdout.flush()
+            if kind is None:
+                self.lines.clear()
+            else:
+                self.lines.pop(kind, None)
+            self._draw_locked()
 
     # -- single-key watcher -------------------------------------------------
     def start_keys(self) -> None:
@@ -277,12 +525,17 @@ class Console:
             return
 
         def watch() -> None:
+            # Sole reader of stdin: keys go to an open prompt if there
+            # is one, otherwise [s] means manual skip.  (Two readers
+            # raced before: the watcher ate the first prompt key.)
             while not self._stop_keys.is_set():
                 try:
                     ch = os.read(sys.stdin.fileno(), 1)
                 except OSError:
                     return
-                if ch in (b"s", b"S") and not self.paused.is_set():
+                if self._ask_queue is not None:
+                    self._ask_queue.put(ch)
+                elif ch in (b"s", b"S"):
                     self.skip_requested.set()
         self._key_thread = threading.Thread(target=watch, daemon=True)
         self._key_thread.start()
@@ -296,6 +549,18 @@ class Console:
                                   termios.TCSADRAIN, self._old_termios)
             self._old_termios = None
 
+    def ask_skip(self, label: str) -> str:
+        subdir = (self.upload_subdir if self.upload_active
+                  else self.download_subdir)
+        choices = [("s", "skip this file (recorded, not uploaded)")]
+        if subdir:
+            choices.append(
+                ("d", f"skip the whole subdirectory /{subdir} "
+                      f"(recorded)"))
+        choices += [("c", "continue this file"),
+                    ("q", "quit the whole run")]
+        return self.ask(f"Manual skip? {label}", choices)
+
     # -- blocking choice prompt (pauses transfer) ---------------------------
     def ask(self, title: str, choices: list[tuple[str, str]]) -> str:
         """choices: [(key, description), ...]; returns the chosen key."""
@@ -306,15 +571,19 @@ class Console:
             for key, desc in choices:
                 print(f"  [{key}] {desc}")
             valid = {k for k, _ in choices}
-            if sys.stdin.isatty():
-                while True:
-                    ch = os.read(sys.stdin.fileno(), 1).decode(
-                        errors="ignore").lower()
-                    if ch in valid:
-                        print(f"-> {ch}")
-                        return ch
-                    if ch == "\x03":
-                        raise KeyboardInterrupt
+            if sys.stdin.isatty() and self._key_thread is not None:
+                self._ask_queue = queue_module.Queue()
+                try:
+                    while True:
+                        ch = self._ask_queue.get().decode(
+                            errors="ignore").lower()
+                        if ch in valid:
+                            print(f"-> {ch}")
+                            return ch
+                        if ch == "\x03":
+                            raise KeyboardInterrupt
+                finally:
+                    self._ask_queue = None
             else:
                 while True:
                     answer = input("choice: ").strip().lower()
@@ -349,7 +618,8 @@ class State:
     def __init__(self, path: Path):
         self.path = path
         self.data = {"completed": {}, "directories": {},
-                     "skipped_manual": {}, "scan": {"max_id": 0, "docs": []}}
+                     "skipped_manual": {}, "skipped_dirs": [],
+                     "scan": {"max_id": 0, "docs": []}}
         if path.exists():
             self.data.update(json.loads(path.read_text(encoding="utf-8")))
 
@@ -364,6 +634,20 @@ class State:
 # --------------------------------------------------------------------------
 # Download (whole file, resumable staging)
 # --------------------------------------------------------------------------
+
+async def _check_download_skip(console: Console, label: str) -> None:
+    while console.paused.is_set():
+        await asyncio.sleep(0.2)   # a prompt is open; hold the download
+    if console.skip_requested.is_set() and not console.upload_active:
+        console.skip_requested.clear()
+        choice = await asyncio.to_thread(console.ask_skip, label)
+        if choice == "d" and console.download_subdir:
+            console.skipped_dirs.add(console.download_subdir)
+            raise SkipFile(label)
+        if choice == "s":
+            raise SkipFile(label)
+        if choice == "q":
+            raise KeyboardInterrupt
 
 async def download_whole(rel: str, staged: Path, expected: int,
                          console: Console, label: str) -> int:
@@ -383,13 +667,21 @@ async def download_whole(rel: str, staged: Path, expected: int,
                 console.progress(
                     f"{label} download {done * 100 // max(actual, 1)}% "
                     f"{fmt_bytes(done)}/{fmt_bytes(actual)} "
-                    f"{fmt_bytes(done / elapsed)}/s")
+                    f"{fmt_bytes(done / elapsed)}/s", "download")
+                await _check_download_skip(console, label)
         os.chmod(staged, 0o600)
         return staged.stat().st_size
 
     offset = staged.stat().st_size if staged.exists() else 0
     if offset == expected and staged.exists():
         return offset          # already fully staged; avoid rclone 416
+    if offset > expected:
+        # Stale staging from a different/larger source file: appending
+        # at this offset would upload garbage.  Start over.
+        console.log(f"  ! staged {rel} is {offset} bytes, listing says "
+                    f"{expected}; re-downloading from scratch")
+        staged.unlink(missing_ok=True)
+        offset = 0
     cmd = [RCLONE, "cat", "--offset", str(offset), src_join(SOURCE, rel)]
     err = tempfile.TemporaryFile()
     proc = await asyncio.create_subprocess_exec(
@@ -412,7 +704,8 @@ async def download_whole(rel: str, staged: Path, expected: int,
                 console.progress(
                     f"{label} download {pct}% {fmt_bytes(done)}/"
                     f"{fmt_bytes(expected)} {fmt_bytes(speed)}/s "
-                    f"ETA {fmt_eta(eta)}")
+                    f"ETA {fmt_eta(eta)}", "download")
+                await _check_download_skip(console, label)
         rc = await proc.wait()
         if rc != 0:
             err.seek(0)
@@ -462,34 +755,55 @@ class SkipFile(Exception):
     pass
 
 
-async def flood_wait_retry(factory, console: Console, label: str):
+async def flood_wait_retry(factory, console: Console, label: str,
+                           check_skip=None):
     from pyrogram.errors import FloodWait
     while True:
+        if check_skip is not None:
+            await check_skip()
         try:
             return await factory()
         except FloodWait as exc:
             wait = int(getattr(exc, "value", 0) or 0) + 1
             console.log(f"  FloodWait {wait}s ({label})")
-            await asyncio.sleep(wait)
+            for _ in range(wait):
+                await asyncio.sleep(1)
+                if check_skip is not None:
+                    await check_skip()
 
 
 async def send_document(app, chat_id: int, path: Path, name: str,
                         size: int, caption: str, console: Console,
-                        label: str):
+                        label: str, allow_skip: bool = True):
     """Upload one document; raises SkipFile if the user pressed `s` and
-    confirmed skipping.  Adapted from tgfuse-fork's fast upload."""
+    confirmed skipping.  Adapted from tgfuse-fork's fast upload.
+    allow_skip=False for directory markers: an `s` press there must
+    not offer (or crash on) skipping a stale previous file."""
+    console.upload_active = True
+    try:
+        return await _send_document_inner(
+            app, chat_id, path, name, size, caption, console, label,
+            allow_skip)
+    finally:
+        console.upload_active = False
+
+
+async def _send_document_inner(app, chat_id: int, path: Path, name: str,
+                               size: int, caption: str,
+                               console: Console, label: str,
+                               allow_skip: bool = True):
     import pyrogram.session.session
     from pyrogram import raw, types
     from pyrogram.errors import FloodWait, RPCError
 
     async def check_skip() -> None:
-        if console.skip_requested.is_set():
+        if allow_skip and console.skip_requested.is_set():
+            console.skip_requested.clear()
             choice = await asyncio.to_thread(
-                console.ask,
-                f"Manual skip? {label} {name}",
-                [("s", "skip this file (recorded, not uploaded)"),
-                 ("c", "continue this file"),
-                 ("q", "quit the whole run")])
+                console.ask_skip, f"{label} {name}")
+            if choice == "d" and console.upload_subdir:
+                console.skipped_dirs.add(console.upload_subdir)
+                raise SkipFile(name)
             if choice == "s":
                 raise SkipFile(name)
             if choice == "q":
@@ -502,7 +816,9 @@ async def send_document(app, chat_id: int, path: Path, name: str,
         else:
             await check_skip()
             uploaded = await flood_wait_retry(
-                lambda: app.save_file(str(path)), console, name)
+                lambda: app.save_file(str(path)), console, name,
+                check_skip)
+        await check_skip()
         media = raw.types.InputMediaUploadedDocument(
             mime_type=app.guess_mime_type(name) or "application/zip",
             file=uploaded, force_file=True,
@@ -514,7 +830,7 @@ async def send_document(app, chat_id: int, path: Path, name: str,
                 lambda: app.invoke(raw.functions.messages.SendMedia(
                     peer=peer, media=media,
                     message=caption, random_id=app.rnd_id())),
-                console, name)
+                console, name, check_skip)
             break
         except RPCError as exc:
             if "FILE_PART" in str(exc) and "MISSING" in str(exc) \
@@ -589,6 +905,8 @@ async def _save_big_file(app, path: Path, name: str, size: int,
                     return
                 index, chunk = item
                 failures = 0
+                while console.paused.is_set():
+                    await asyncio.sleep(0.2)
                 while True:
                     try:
                         stored = await session.invoke(
@@ -718,7 +1036,7 @@ async def scan_channel(app, state: State, console: Console,
         empty_chunks = 0 if found else empty_chunks + 1
         current += 200
         console.progress(f"channel scan: up to id {current}, "
-                         f"{len(docs)} tgfuse documents")
+                         f"{len(docs)} tgfuse documents", "scan")
     scan["docs"] = sorted(docs.values(), key=lambda d: d["id"])
     state.save()
     console.clear_progress()
@@ -746,7 +1064,10 @@ class Pacer:
 
 async def run(args) -> int:
     console = Console()
-    dirs, files = load_listing(LISTING_JSON)
+    config_path = load_config(getattr(args, "config", None))
+    if config_path:
+        console.log(f"config={config_path}")
+    dirs, files = load_listing(LISTING_JSON, LISTING_PREFIX)
     total_bytes = sum(size for _, size in files)
     console.log(f"listing={LISTING_JSON} source={SOURCE} "
                 f"destination=/{TARGET_DIR} chat_id={CHAT_ID}")
@@ -767,6 +1088,24 @@ async def run(args) -> int:
     if not tg_id or not tg_hash or not tg_token:
         raise RuntimeError(
             "TG_ID, TG_HASH and TG_TOKEN must be in the environment")
+
+    # Older/plain pyrogram lacks raw types newer Telegram servers
+    # reference in updates (e.g. UpdateBotNewBusinessMessage); the
+    # attribute error then kills uploads mid-transfer.  Stub any
+    # missing names so update parsing can ignore them.  Upgrading to
+    # pyrofork is still the real fix.
+    try:
+        from pyrogram.raw import types as _raw_types
+        for _name in ("UpdateBotNewBusinessMessage",
+                      "UpdateBotEditBusinessMessage",
+                      "UpdateBotDeleteBusinessMessages",
+                      "UpdateBusinessBotCallbackQuery",
+                      "UpdateBotSubscriptionExpire"):
+            if not hasattr(_raw_types, _name):
+                setattr(_raw_types, _name,
+                        type(_name, (object,), {"ID": 0}))
+    except Exception:
+        pass
 
     from pyrogram.client import Client
     from pyrogram.enums import ChatType
@@ -797,6 +1136,26 @@ async def run(args) -> int:
         async with Client("cpjson", api_id=int(tg_id),
                           api_hash=tg_hash, bot_token=tg_token,
                           proxy=proxy, workdir=str(session_dir)) as app:
+            # Prime the peer cache.  A fresh session does not know the
+            # channel peer yet, and older pyrogram versions reject
+            # channel ids above the old 32-bit range in get_peer_type
+            # ("Peer id invalid: -1005869529300"), even though the bot
+            # is a channel admin.  Fetching the channel directly with
+            # access_hash=0 and storing the peer makes resolve_peer
+            # hit the cache from then on.
+            try:
+                await app.resolve_peer(CHAT_ID)
+            except Exception:
+                from pyrogram import raw
+                channel_id = -1000000000000 - CHAT_ID
+                result = await flood_wait_retry(
+                    lambda: app.invoke(
+                        raw.functions.channels.GetChannels(id=[
+                            raw.types.InputChannel(
+                                channel_id=channel_id, access_hash=0)])),
+                    console, "prime channel peer")
+                await app.fetch_peers(result.chats)
+                await app.resolve_peer(CHAT_ID)
             chat = await flood_wait_retry(
                 lambda: app.get_chat(CHAT_ID), console, "get chat")
             if chat.type != ChatType.CHANNEL:
@@ -831,6 +1190,8 @@ async def run(args) -> int:
             id_by_path = {p: d for d, p in path_by_id.items() if p}
 
             skipped_subtrees: set[str] = set()
+            resolved_dirs: dict[str, str | None] = {}
+            adopted_dirs: set[str] = set()   # existing tree taken as-is
 
             async def send_marker(full: str, did: str, parent_id: str):
                 while True:
@@ -846,7 +1207,8 @@ async def run(args) -> int:
                             build_directory_caption(
                                 did, parent_id,
                                 os.path.basename(full).encode("utf-8")),
-                            console, f"mkdir /{full}")
+                            console, f"mkdir /{full}",
+                            allow_skip=False)
                     finally:
                         os.unlink(marker)
                     pacer.done()
@@ -891,6 +1253,13 @@ async def run(args) -> int:
                 return msg
 
             async def ensure_directory(rel: str) -> str | None:
+                if rel in resolved_dirs:
+                    return resolved_dirs[rel]
+                result = await _ensure_directory(rel)
+                resolved_dirs[rel] = result
+                return result
+
+            async def _ensure_directory(rel: str) -> str | None:
                 """rel '' = TARGET_DIR root.  None = subtree skipped."""
                 full = TARGET_DIR if not rel else f"{TARGET_DIR}/{rel}"
                 if any(full == s or full.startswith(s + "/")
@@ -908,6 +1277,16 @@ async def run(args) -> int:
                 if existing_id == expected_id and meta is not None \
                         and meta["parent_id"] == parent_id:
                     return expected_id
+                parent_full = (TARGET_DIR if not os.path.dirname(rel)
+                               else f"{TARGET_DIR}/{os.path.dirname(rel)}")
+                if existing_id is not None and existing_id != expected_id \
+                        and parent_full in adopted_dirs \
+                        and dir_meta.get(existing_id, {}).get(
+                            "parent_id") == parent_id:
+                    # Part of an existing tree already adopted as-is:
+                    # follow it silently instead of asking per directory.
+                    adopted_dirs.add(full)
+                    return existing_id
                 if existing_id is not None and existing_id != expected_id:
                     choice = await asyncio.to_thread(
                         console.ask,
@@ -918,6 +1297,7 @@ async def run(args) -> int:
                          ("s", "skip this subtree"),
                          ("q", "quit")])
                     if choice == "u":
+                        adopted_dirs.add(full)
                         return existing_id
                     if choice == "s":
                         skipped_subtrees.add(full)
@@ -937,6 +1317,7 @@ async def run(args) -> int:
                          ("s", "skip this subtree"),
                          ("q", "quit")])
                     if choice == "u":
+                        adopted_dirs.add(full)
                         id_by_path[full] = expected_id
                         return expected_id
                     if choice == "s":
@@ -975,6 +1356,7 @@ async def run(args) -> int:
                 files_by_parent.setdefault(expected_id, {})
                 return expected_id
 
+            console.skip_requested.clear()
             await ensure_directory("")
             for rel in dirs:
                 await ensure_directory(rel)
@@ -1001,6 +1383,9 @@ async def run(args) -> int:
                     continue
                 if f"{TARGET_DIR}/{rel}" in state.data["skipped_manual"]:
                     continue
+                if any(f"{TARGET_DIR}/{rel}".startswith(d + "/")
+                       for d in state.data.get("skipped_dirs", [])):
+                    continue
                 parent_id = await ensure_directory(os.path.dirname(rel))
                 if parent_id is None:
                     continue
@@ -1018,6 +1403,29 @@ async def run(args) -> int:
                             return actual
                     return None
 
+                legacy_status, legacy_size = legacy_part_set(
+                    existing, base, size)
+                if legacy_status == "complete":
+                    skipped_existing += 1
+                    continue
+                if legacy_status == "broken":
+                    choice = await asyncio.to_thread(
+                        console.ask,
+                        f"Existing split parts for {rel} do not form a "
+                        f"complete/contiguous set (older splitter); "
+                        f"uploading normally would duplicate it",
+                        [("s", "skip this file"),
+                         ("u", "upload anyway (duplicate)"),
+                         ("q", "quit")])
+                    if choice == "s":
+                        continue
+                    if choice == "q":
+                        raise KeyboardInterrupt
+                    legacy_status = None
+                if legacy_status == "partial":
+                    ranges = legacy_ranges(size, legacy_size)
+                    names = [f"{base}.part{i:03d}"
+                             for i, _, _ in ranges]
                 remaining = []
                 for (part_index, offset, count), upload_name in \
                         zip(ranges, names):
@@ -1053,6 +1461,9 @@ async def run(args) -> int:
                 tasks.append({
                     "index": index, "rel": rel, "size": size, "base": base,
                     "parent_id": parent_id,
+                    "legacy_part_size": (legacy_size
+                                         if legacy_status == "partial"
+                                         else None),
                     "staged": staging / ("dl-" + hashlib.md5(
                         f"{TARGET_DIR}/{rel}".encode()).hexdigest()
                         + ".bin")})
@@ -1075,6 +1486,12 @@ async def run(args) -> int:
 
             async def producer() -> None:
                 for task in tasks:
+                    if any(f"{TARGET_DIR}/{task['rel']}".startswith(
+                            d + "/") for d in console.skipped_dirs):
+                        continue
+                    console.download_subdir = (
+                        f"{TARGET_DIR}/{os.path.dirname(task['rel'])}"
+                        if os.path.dirname(task["rel"]) else None)
                     while console.paused.is_set():
                         await asyncio.sleep(0.5)
                     while 0 < staged_bytes() \
@@ -1093,6 +1510,18 @@ async def run(args) -> int:
                             break
                         except asyncio.CancelledError:
                             raise
+                        except SkipFile:
+                            for d in console.skipped_dirs:
+                                if d not in state.data.setdefault(
+                                        "skipped_dirs", []):
+                                    state.data["skipped_dirs"].append(d)
+                            state.data["skipped_manual"][
+                                f"{TARGET_DIR}/{task['rel']}"] = True
+                            state.save()
+                            console.log(
+                                f"  skipped manually: {task['rel']}")
+                            last_error = "skipped"
+                            break
                         except Exception as exc:
                             last_error = exc
                             console.log(
@@ -1100,12 +1529,15 @@ async def run(args) -> int:
                                 f"{attempt}/{RETRIES} failed: {exc}")
                             if attempt < RETRIES:
                                 await asyncio.sleep(RETRY_WAIT)
+                    if last_error == "skipped":
+                        continue
                     if last_error is not None:
                         await queue.put(("error", task, last_error))
                         return
                     await queue.put(("file", task, None))
                 await queue.put(("done", None, None))
 
+            console.skip_requested.clear()
             producer_task = asyncio.create_task(producer())
             uploaded = skipped_manual = 0
             done_bytes = 0
@@ -1119,13 +1551,28 @@ async def run(args) -> int:
                         raise error
                     actual = task["actual_size"]
                     label = f"[{task['index']}/{len(files)}] {task['rel']}"
+                    console.upload_subdir = (
+                        f"{TARGET_DIR}/{os.path.dirname(task['rel'])}"
+                        if os.path.dirname(task["rel"]) else None)
+                    if any(f"{TARGET_DIR}/{task['rel']}".startswith(
+                            d + "/") for d in console.skipped_dirs):
+                        console.log(f"  skipped (subdirectory): "
+                                    f"{task['rel']}")
+                        task["staged"].unlink(missing_ok=True)
+                        continue
                     if actual == 0:
                         console.log(f"  ! skipping zero-byte download "
                                     f"{task['rel']}")
                         task["staged"].unlink(missing_ok=True)
                         continue
-                    ranges = part_ranges(actual)
-                    names = upload_names(task["base"], actual)
+                    if task.get("legacy_part_size"):
+                        ranges = legacy_ranges(
+                            actual, task["legacy_part_size"])
+                        names = [f"{task['base']}.part{i:03d}"
+                                 for i, _, _ in ranges]
+                    else:
+                        ranges = part_ranges(actual)
+                        names = upload_names(task["base"], actual)
                     existing = files_by_parent.setdefault(
                         task["parent_id"], {})
                     try:
@@ -1137,7 +1584,12 @@ async def run(args) -> int:
                                     and done.get("upload_name") \
                                     == upload_name:
                                 continue
-                            if existing.get(upload_name) == count:
+                            if existing.get(upload_name) == count or any(
+                                    norm_name(actual)
+                                    == norm_name(upload_name)
+                                    and actual_size == count
+                                    for actual, actual_size
+                                    in existing.items()):
                                 continue
                             if len(ranges) == 1:
                                 part_path = task["staged"]
@@ -1252,6 +1704,12 @@ async def run(args) -> int:
                                     part_path.unlink(missing_ok=True)
                     except SkipFile:
                         skipped_manual += 1
+                        for d in console.skipped_dirs:
+                            if d not in state.data.setdefault(
+                                    "skipped_dirs", []):
+                                state.data["skipped_dirs"].append(d)
+                                console.log(
+                                    f"  subdirectory skipped: /{d}")
                         state.data["skipped_manual"][
                             f"{TARGET_DIR}/{task['rel']}"] = {
                             "size": actual, "at": int(time.time())}
@@ -1279,6 +1737,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
                         help="print the plan from LISTING_JSON only")
+    parser.add_argument("--config", default=None,
+                        help="config file (default: ./cpjson.conf or "
+                             "cpjson.conf next to the script)")
     parser.add_argument("--rescan", action="store_true",
                         help="ignore the cached channel scan")
     args = parser.parse_args()
