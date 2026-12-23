@@ -175,9 +175,15 @@ reject modern channel ids when the peer is not yet cached.
   size already exist under the same directory is skipped. Telegram
   truncates long document names (observed at 69 characters, keeping the
   extension) and may normalise punctuation, so existing-file matching
-  also accepts a long truncated/normalised name as the same file when
-  the size (and parent directory) match; two distinct long names that
-  truncate to the same stored name are both kept in the index. The scan is
+  also accepts a name as the same file when the extension is the same,
+  the size (and parent directory) match, and the alphanumeric-only
+  stems are equal, one is a long prefix of the other, or they are
+  broadly similar (similarity at least 0.8, with the same digit
+  sequences, so numbered siblings such as `Track 01`/`Track 02` never
+  match each other); the size-mismatch prompt only fires on the
+  equal/prefix forms, not on broad similarity alone. Two distinct long
+  names that truncate to the same stored name are both kept in the
+  index. The scan is
   cached in the state file with a message-ID watermark, so reruns only
   fetch newer messages; `--rescan` forces a full scan.
 - The directory structure follows the markers already in the channel. On

@@ -359,11 +359,13 @@ def part_ranges(size: int) -> list[tuple[int, int, int]]:
             for i in range(count)]
 
 
-def legacy_part_set(existing: dict, base: str, size: int):
+def legacy_part_set(existing, base: str, size: int):
     """Recognise a file uploaded by the older unconditional splitter
     (e.g. 1800 MiB chunks named ``name.part001`` with no dot), which
     the normal whole-file / .part.001 checks miss, causing duplicate
-    uploads.  Returns (status, part_size):
+    uploads.  ``existing`` is a name->size dict or a list of
+    (name, size) pairs (the list form keeps same-name duplicates).
+    Returns (status, part_size):
       ("complete", P)  contiguous parts summing to size -> skip file
       ("partial", P)   contiguous prefix; resume with same P/naming
       ("broken", None) parts exist but gaps/non-uniform -> ask user
@@ -376,10 +378,31 @@ def legacy_part_set(existing: dict, base: str, size: int):
     # "name_mp4_part001").
     norm_pattern = re.compile(
         re.escape(norm_name(base)) + r"_part(\d{3})$")
-    for name, sz in existing.items():
+    # Telegram also truncates long document names, so a long base may
+    # be stored as a truncated stem + ".part001" (or the normalised
+    # "_part001").  Accept a long stem that is a prefix of the base;
+    # the contiguous/sum checks below still decide skip vs ask.
+    trunc_pattern = re.compile(r"^(.*)\.part(\d{3})$")
+    trunc_norm_pattern = re.compile(r"^(.*)_part(\d{3})$")
+    norm_base = norm_name(base)
+    items = existing.items() if isinstance(existing, dict) else existing
+    for name, sz in items:
         m = pattern.match(name) or norm_pattern.match(norm_name(name))
-        if m:
-            parts[int(m.group(1))] = sz
+        index = int(m.group(1)) if m else None
+        if index is None:
+            tm = trunc_pattern.match(name)
+            stem = norm_name(tm.group(1)) if tm else None
+            if tm and len(stem) >= 32 and norm_base.startswith(stem):
+                index = int(tm.group(2))
+            else:
+                tm = trunc_norm_pattern.match(norm_name(name))
+                if tm and len(tm.group(1)) >= 32 \
+                        and norm_base.startswith(tm.group(1)):
+                    index = int(tm.group(2))
+        if index is not None:
+            if index in parts and parts[index] != sz:
+                return "broken", None
+            parts[index] = sz
     if not parts:
         return None, None
     indices = sorted(parts)
@@ -419,22 +442,54 @@ def norm_name(name: str) -> str:
                   unicodedata.normalize("NFC", name).casefold()).strip("_")
 
 
-def name_matches(actual: str, wanted: str) -> bool:
+def _alnum(text: str) -> str:
+    """Letters/digits only, case-folded: spaces and punctuation dropped."""
+    return "".join(ch for ch in unicodedata.normalize("NFC", text).casefold()
+                   if ch.isalnum())
+
+
+def name_matches(actual: str, wanted: str,
+                 strong_only: bool = False) -> bool:
     """True if a channel file name corresponds to the wanted name.
 
-    Telegram truncates long document names (observed at ~64 chars,
-    keeping the extension), so a truncated stem that is a long prefix
-    of the wanted stem also matches.  Callers always compare size (and
-    parent) as well, so a prefix collision alone cannot skip a file.
+    Telegram rewrites document names (spaces/punctuation become
+    underscores, some characters drop) and truncates long ones
+    (observed at ~69 chars, keeping the extension).  So names match
+    when the extension is the same and the alphanumeric-only stems are
+    equal, one is a long prefix of the other (truncation), or they are
+    broadly similar.  Callers always compare size (and parent) as
+    well, so a similar name alone cannot skip a file.
+
+    ``strong_only`` drops the broad-similarity step, keeping only the
+    equal/prefix forms.  It is for checks that do not also compare
+    size (the planning-stage size-mismatch prompt): there, similarity
+    alone would match sibling files such as ``Track 01``/``Track 02``
+    and prompt on every one of them.  The similarity step also
+    requires the same digit sequences, so numbered siblings never
+    match each other even at the same size; a truncated name still
+    matches through the prefix step above.
     """
     if norm_name(actual) == norm_name(wanted):
         return True
     actual_stem, actual_ext = os.path.splitext(actual)
     wanted_stem, wanted_ext = os.path.splitext(wanted)
-    actual_stem, wanted_stem = norm_name(actual_stem), norm_name(wanted_stem)
-    return (norm_name(actual_ext) == norm_name(wanted_ext)
-            and len(actual_stem) >= 32
-            and wanted_stem.startswith(actual_stem))
+    if _alnum(actual_ext) != _alnum(wanted_ext):
+        return False
+    actual_stem, wanted_stem = _alnum(actual_stem), _alnum(wanted_stem)
+    if not actual_stem or not wanted_stem:
+        return False
+    if actual_stem == wanted_stem:
+        return True
+    shorter, longer = sorted((actual_stem, wanted_stem), key=len)
+    if len(shorter) >= 20 and longer.startswith(shorter):
+        return True
+    if strong_only:
+        return False
+    if re.findall(r"\d+", actual_stem) != re.findall(r"\d+", wanted_stem):
+        return False
+    import difflib
+    return difflib.SequenceMatcher(
+        None, actual_stem, wanted_stem).ratio() >= 0.8
 
 
 def fit_name(name: str, max_bytes: int = 230) -> str:
@@ -1209,13 +1264,17 @@ async def run(args) -> int:
 
             # Existing tree from the channel scan.
             dir_meta: dict[str, dict] = {}
-            files_by_parent: dict[str, dict[str, int]] = {}
+            # (name, size) pairs per parent, not a name->size dict:
+            # two distinct long names can truncate to the same stored
+            # name, and a dict would silently drop one of them.
+            files_by_parent: dict[str, list[tuple[str, int]]] = {}
             for doc in docs:
                 if doc["kind"] == "directory":
                     dir_meta[doc["directory_id"]] = doc  # newest wins
                 else:
                     files_by_parent.setdefault(
-                        doc["parent_id"], {})[doc["name"]] = doc["size"]
+                        doc["parent_id"], []).append(
+                            (doc["name"], doc["size"]))
             path_by_id: dict[str, str] = {ROOT_DIRECTORY_ID: ""}
             pending = dict(dir_meta)
             while pending:
@@ -1400,7 +1459,7 @@ async def run(args) -> int:
                     "parent_id": parent_id,
                     "dir_name": os.path.basename(full)}
                 orphan_ids.discard(expected_id)
-                files_by_parent.setdefault(expected_id, {})
+                files_by_parent.setdefault(expected_id, [])
                 return expected_id
 
             console.skip_requested.clear()
@@ -1439,14 +1498,28 @@ async def run(args) -> int:
                 base = fit_name(os.path.basename(rel))
                 ranges = part_ranges(size)
                 names = upload_names(base, size)
-                existing = files_by_parent.setdefault(parent_id, {})
+                existing = files_by_parent.setdefault(parent_id, [])
 
-                def locate(name: str, existing=existing) -> str | None:
-                    if name in existing:
-                        return name
-                    for actual in existing:
-                        if name_matches(actual, name):
-                            return actual
+                def locate(name: str, count: int,
+                           existing=existing) -> tuple[str, int] | None:
+                    # Exact name first, then a truncated/normalised/
+                    # similar name with the right size, then a strong
+                    # (equal/truncated) match at any size, for the
+                    # size-mismatch prompt.  The last step must not
+                    # use broad similarity: it has no size check, so
+                    # a sibling like "Track 01" would prompt as a
+                    # mismatch for "Track 02" on every file.
+                    for actual, actual_size in existing:
+                        if actual == name and actual_size == count:
+                            return actual, actual_size
+                    for actual, actual_size in existing:
+                        if actual_size == count \
+                                and name_matches(actual, name):
+                            return actual, actual_size
+                    for actual, actual_size in existing:
+                        if actual == name or name_matches(
+                                actual, name, strong_only=True):
+                            return actual, actual_size
                     return None
 
                 legacy_status, legacy_size = legacy_part_set(
@@ -1480,15 +1553,15 @@ async def run(args) -> int:
                     if done and done.get("upload_name") == upload_name \
                             and done.get("size") == count:
                         continue
-                    found = locate(upload_name)
-                    if found is not None and existing[found] == count:
+                    found = locate(upload_name, count)
+                    if found is not None and found[1] == count:
                         continue
                     if found is not None:
                         choice = await asyncio.to_thread(
                             console.ask,
                             f"File mismatch: {rel} part {part_index} "
-                            f"exists in channel as {found} "
-                            f"({existing[found]} bytes), expected "
+                            f"exists in channel as {found[0]} "
+                            f"({found[1]} bytes), expected "
                             f"{count} bytes",
                             [("s", "skip this file"),
                              ("u", "upload anyway (duplicate name)"),
@@ -1624,7 +1697,7 @@ async def run(args) -> int:
                         ranges = part_ranges(actual)
                         names = upload_names(task["base"], actual)
                     existing = files_by_parent.setdefault(
-                        task["parent_id"], {})
+                        task["parent_id"], [])
                     try:
                         for (part_index, offset, count), upload_name in \
                                 zip(ranges, names):
@@ -1634,11 +1707,9 @@ async def run(args) -> int:
                                     and done.get("upload_name") \
                                     == upload_name:
                                 continue
-                            if existing.get(upload_name) == count or any(
-                                    name_matches(actual, upload_name)
-                                    and actual_size == count
-                                    for actual, actual_size
-                                    in existing.items()):
+                            if any(name_matches(actual, upload_name)
+                                   and actual_size == count
+                                   for actual, actual_size in existing):
                                 continue
                             if len(ranges) == 1:
                                 part_path = task["staged"]
@@ -1733,7 +1804,10 @@ async def run(args) -> int:
                                                 raise RuntimeError(
                                                     "upload verification "
                                                     "failed; retrying")
-                                        existing[upload_name] = count
+                                        if (upload_name, count) \
+                                                not in existing:
+                                            existing.append(
+                                                (upload_name, count))
                                         state.data["completed"][
                                             f"{TARGET_DIR}/{task['rel']}"
                                             f"#{part_index}"] = {
