@@ -172,7 +172,12 @@ reject modern channel ids when the peer is not yet cached.
 
 - Before uploading, the channel is scanned (bot-mode message-ID chunks) and
   existing directory markers and files are indexed. A file whose name and
-  size already exist under the same directory is skipped. The scan is
+  size already exist under the same directory is skipped. Telegram
+  truncates long document names (observed at 69 characters, keeping the
+  extension) and may normalise punctuation, so existing-file matching
+  also accepts a long truncated/normalised name as the same file when
+  the size (and parent directory) match; two distinct long names that
+  truncate to the same stored name are both kept in the index. The scan is
   cached in the state file with a message-ID watermark, so reruns only
   fetch newer messages; `--rescan` forces a full scan.
 - The directory structure follows the markers already in the channel. On
@@ -199,9 +204,11 @@ reject modern channel ids when the peer is not yet cached.
   (note the extra dot compared with `tg_rclone_big.py`'s `.part001`).
   Files already in the channel as an older unconditional split (e.g.
   1800 MiB `.part001` chunks, including files that never needed splitting)
-  are recognised: a complete contiguous part set summing to the file size
-  is skipped, a contiguous prefix is resumed in the same part size and
-  naming, and a broken set pauses and asks before duplicating anything.
+  are recognised, including when a long part name was truncated or
+  normalised in the channel: a complete contiguous part set summing to
+  the file size is skipped, a contiguous prefix is resumed in the same
+  part size and naming, and a broken set pauses and asks before
+  duplicating anything.
   Zero-byte files are skipped, as Telegram cannot store them.
   `STAGING_BUDGET_GB` only pauses prefetch downloads; it is not a hard
   cap on staging disk use. A file larger than the budget is still
@@ -212,9 +219,11 @@ reject modern channel ids when the peer is not yet cached.
   `MIN_FILE_SIZE_BYTES` / `MAX_FILE_SIZE_BYTES` / `DEFER_IMAGES` restrict a
   run to e.g. large files only (`MIN_FILE_SIZE_BYTES = 20971521` for
   >20 MiB), complementing a small-file run elsewhere.
-- After each marker and file-part upload, the returned message is fetched
-  back and checked against what was sent (directory id/parent/name, or
-  parent/file name/size). This catches the case where a concurrent
+- After each marker and file-part upload, the returned message itself is
+  checked against what was sent (directory id/parent/name, or
+  parent/file name/size, with truncated/normalised file names accepted
+  as above); it is fetched back by id only if that check fails. This
+  catches the case where a concurrent
   uploader using the same bot makes the send response point at the other
   uploader's message, which would otherwise record a file as uploaded
   while it never landed in the channel. On mismatch the run pauses and

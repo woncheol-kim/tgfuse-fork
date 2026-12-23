@@ -419,6 +419,24 @@ def norm_name(name: str) -> str:
                   unicodedata.normalize("NFC", name).casefold()).strip("_")
 
 
+def name_matches(actual: str, wanted: str) -> bool:
+    """True if a channel file name corresponds to the wanted name.
+
+    Telegram truncates long document names (observed at ~64 chars,
+    keeping the extension), so a truncated stem that is a long prefix
+    of the wanted stem also matches.  Callers always compare size (and
+    parent) as well, so a prefix collision alone cannot skip a file.
+    """
+    if norm_name(actual) == norm_name(wanted):
+        return True
+    actual_stem, actual_ext = os.path.splitext(actual)
+    wanted_stem, wanted_ext = os.path.splitext(wanted)
+    actual_stem, wanted_stem = norm_name(actual_stem), norm_name(wanted_stem)
+    return (norm_name(actual_ext) == norm_name(wanted_ext)
+            and len(actual_stem) >= 32
+            and wanted_stem.startswith(actual_stem))
+
+
 def fit_name(name: str, max_bytes: int = 230) -> str:
     b = name.encode("utf-8")
     if len(b) > max_bytes:
@@ -1242,20 +1260,23 @@ async def run(args) -> int:
                     # With a concurrent same-bot uploader, SendMedia can
                     # return the other uploader's message update, which
                     # is how markers were lost/misrecorded before.
-                    verified = False
-                    msg_id = getattr(msg, "id", None)
-                    if msg_id:
-                        fetched = await flood_wait_retry(
-                            lambda: app.get_messages(CHAT_ID, msg_id),
-                            console, "marker verify")
+                    def _marker_matches(candidate) -> bool:
                         meta = parse_caption(
-                            getattr(fetched, "caption", None))
-                        verified = bool(
+                            getattr(candidate, "caption", None))
+                        return bool(
                             meta and meta["kind"] == "directory"
                             and meta["directory_id"] == did
                             and meta["parent_id"] == parent_id
                             and meta["name"] == os.path.basename(
                                 full).encode("utf-8"))
+
+                    msg_id = getattr(msg, "id", None)
+                    verified = _marker_matches(msg)
+                    if not verified and msg_id:
+                        fetched = await flood_wait_retry(
+                            lambda: app.get_messages(CHAT_ID, msg_id),
+                            console, "marker verify")
+                        verified = _marker_matches(fetched)
                     if verified:
                         break
                     choice = await asyncio.to_thread(
@@ -1423,9 +1444,8 @@ async def run(args) -> int:
                 def locate(name: str, existing=existing) -> str | None:
                     if name in existing:
                         return name
-                    wanted = norm_name(name)
                     for actual in existing:
-                        if norm_name(actual) == wanted:
+                        if name_matches(actual, name):
                             return actual
                     return None
 
@@ -1615,8 +1635,7 @@ async def run(args) -> int:
                                     == upload_name:
                                 continue
                             if existing.get(upload_name) == count or any(
-                                    norm_name(actual)
-                                    == norm_name(upload_name)
+                                    name_matches(actual, upload_name)
                                     and actual_size == count
                                     for actual, actual_size
                                     in existing.items()):
@@ -1657,32 +1676,53 @@ async def run(args) -> int:
                                         # other uploader's update, and
                                         # recording completion then
                                         # would silently lose the file.
-                                        verified = False
+                                        def _matches(doc) -> bool:
+                                            return bool(
+                                                doc
+                                                and doc["kind"] == "file"
+                                                and doc["parent_id"]
+                                                == task["parent_id"]
+                                                and name_matches(
+                                                    doc["name"],
+                                                    upload_name)
+                                                and doc["size"] == count)
+
                                         msg_id = getattr(msg, "id", None)
-                                        if msg_id:
+                                        # The returned message itself is
+                                        # checked first; re-fetching it
+                                        # can transiently return an
+                                        # incomplete/empty message and
+                                        # fail verification for a file
+                                        # that did upload.
+                                        doc = _doc_from_message(msg)
+                                        verified = _matches(doc)
+                                        if not verified and msg_id:
                                             fetched = \
                                                 await flood_wait_retry(
                                                     lambda: app.get_messages(
                                                         CHAT_ID, msg_id),
                                                     console, "verify")
                                             doc = _doc_from_message(fetched)
-                                            verified = bool(
-                                                doc
-                                                and doc["kind"] == "file"
-                                                and doc["parent_id"]
-                                                == task["parent_id"]
-                                                and doc["name"]
-                                                == upload_name
-                                                and doc["size"] == count)
+                                            verified = _matches(doc)
                                         if not verified:
+                                            detail = (
+                                                f"fetched name="
+                                                f"{doc['name']!r} size="
+                                                f"{doc['size']} parent="
+                                                f"{doc['parent_id']}"
+                                                if doc else
+                                                "fetched message has no "
+                                                "recognised file caption")
                                             choice = await asyncio.to_thread(
                                                 console.ask,
                                                 f"Upload verification "
-                                                f"failed for {upload_name}: "
+                                                f"failed for {upload_name} "
+                                                f"(size {count}, parent "
+                                                f"{task['parent_id']}): "
                                                 f"returned message "
-                                                f"{msg_id} is not this "
-                                                f"file (concurrent same-bot "
-                                                f"upload?)",
+                                                f"{msg_id} does not match "
+                                                f"[{detail}] (concurrent "
+                                                f"same-bot upload?)",
                                                 [("r", "re-upload this part"),
                                                  ("c", "continue and record "
                                                        "as uploaded"),
