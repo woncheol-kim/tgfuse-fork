@@ -81,6 +81,8 @@ TARGET_DIR = "2017"                      # destination folder in channel root
 CHAT_ID = -1005869529300                 # Telegram channel id (TIMF)
 STATE_FILE = "cpjson_2017.state.json"  # resume state + channel scan cache
 STAGING_DIR = "cpjson_staging"         # whole-file downloads land here
+SPLIT_TMP_DIR = ""                     # split-part temp files; "" = STAGING_DIR,
+                                       # e.g. "/tmp" if that is tmpfs
 SESSION_DIR = "cpjson_session"         # Pyrogram bot session
 RCLONE = "rclone"
 INTERVAL = 3.0                           # min seconds between TG messages
@@ -95,7 +97,8 @@ DEFER_IMAGES = False                     # skip image files for now
 
 CONFIG_KEYS = (
     "LISTING_JSON", "LISTING_PREFIX", "SOURCE", "TARGET_DIR", "CHAT_ID",
-    "STATE_FILE", "STAGING_DIR", "SESSION_DIR", "RCLONE", "INTERVAL",
+    "STATE_FILE", "STAGING_DIR", "SPLIT_TMP_DIR", "SESSION_DIR", "RCLONE",
+    "INTERVAL",
     "PREFETCH", "STAGING_BUDGET_GB", "RETRIES", "RETRY_WAIT",
     "UPLOAD_WORKERS", "MIN_FILE_SIZE_BYTES", "MAX_FILE_SIZE_BYTES",
     "DEFER_IMAGES", "PART_BYTES", "SPLIT_THRESHOLD_BYTES",
@@ -799,8 +802,8 @@ async def download_whole(rel: str, staged: Path, expected: int,
 
 
 def slice_part(staged: Path, offset: int, count: int,
-               staging: Path) -> tuple[Path, str]:
-    fd, tmp = tempfile.mkstemp(prefix="tgfs-slice-", dir=staging)
+               tmp_dir: Path) -> tuple[Path, str]:
+    fd, tmp = tempfile.mkstemp(prefix="tgfs-slice-", dir=tmp_dir)
     path = Path(tmp)
     h = hashlib.sha256()
     remaining = count
@@ -1212,6 +1215,8 @@ async def run(args) -> int:
     state = State(Path(STATE_FILE))
     staging = Path(STAGING_DIR)
     staging.mkdir(parents=True, exist_ok=True)
+    split_tmp = Path(SPLIT_TMP_DIR) if SPLIT_TMP_DIR else staging
+    split_tmp.mkdir(parents=True, exist_ok=True)
     session_dir = Path(SESSION_DIR)
     session_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(session_dir, 0o700)
@@ -1597,11 +1602,17 @@ async def run(args) -> int:
             budget = int(STAGING_BUDGET_GB * 1024 ** 3)
 
             def staged_bytes() -> int:
-                # Count split-part slices too: a part temp file sits next
-                # to the whole staged file while it uploads, so ignoring
-                # it would let prefetch push staging well past the budget.
+                # Count split-part slices too when they share the staging
+                # directory: a part temp file sits next to the whole
+                # staged file while it uploads, so ignoring it would let
+                # prefetch push staging well past the budget.  With a
+                # separate SPLIT_TMP_DIR (e.g. tmpfs) slices do not use
+                # staging disk and are not counted.
                 total = 0
-                for pattern in ("dl-*.bin", "tgfs-slice-*"):
+                patterns = ["dl-*.bin"]
+                if split_tmp.resolve() == staging.resolve():
+                    patterns.append("tgfs-slice-*")
+                for pattern in patterns:
                     for f in staging.glob(pattern):
                         with contextlib.suppress(OSError):
                             total += f.stat().st_size
@@ -1724,7 +1735,7 @@ async def run(args) -> int:
                             else:
                                 part_path, digest = await asyncio.to_thread(
                                     slice_part, task["staged"], offset,
-                                    count, staging)
+                                    count, split_tmp)
                                 cleanup = True
                             try:
                                 last_error = None

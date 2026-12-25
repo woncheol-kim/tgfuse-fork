@@ -222,6 +222,11 @@ reject modern channel ids when the peer is not yet cached.
   one part temp file (up to ~1.86 GiB) sits next to the whole staged
   file, so peak staging use is roughly the largest split file plus one
   part. Prefetch accounting counts those part temp files too.
+  `SPLIT_TMP_DIR` moves the part temp files elsewhere (default: inside
+  `STAGING_DIR`); pointing it at a tmpfs such as `/tmp` keeps the slice
+  write and the upload read off disk and out of the staging budget, at
+  the cost of up to one part (~1.86 GiB) of RAM/tmpfs space. Check
+  `df -h /tmp` first: if `/tmp` is disk-backed there is no gain.
   `MIN_FILE_SIZE_BYTES` / `MAX_FILE_SIZE_BYTES` / `DEFER_IMAGES` restrict a
   run to e.g. large files only (`MIN_FILE_SIZE_BYTES = 20971521` for
   >20 MiB), complementing a small-file run elsewhere.
